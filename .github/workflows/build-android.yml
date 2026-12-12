@@ -1,0 +1,233 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Add controller notice
+        run: |
+          mkdir -p android/app/src/main/java/com/metallic/chiaki/controller
+          cat > android/app/src/main/java/com/metallic/chiaki/controller/ControllerCapabilityChecker.kt <<'KTEOF'
+          package com.metallic.chiaki.controller
+
+          import android.content.Context
+          import android.hardware.Sensor
+          import android.hardware.input.InputManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.InputDevice
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import androidx.appcompat.app.AlertDialog
+
+          /** الميزات اللي نفحصها في اليد */
+          enum class Feature(val label: String, val missingNote: String) {
+              RUMBLE("الاهتزاز", "يدك ما تدعم الاهتزاز، فما راح تحس بالارتجاج في اللعبة."),
+              GYRO("الجايرو", "يدك ما تدعم الجايرو، فالألعاب اللي تعتمد على حركة اليد ما راح تشتغل معها."),
+              TOUCHPAD("التتش باد", "يدك ما فيها تتش باد، فالأوامر اللي تعتمد عليه ما راح تحس بها."),
+              ADAPTIVE_TRIGGERS("الزناد التكيفي", "يدك ما تدعم الزناد التكيفي، فما راح تحس بمقاومة الأزرار."),
+              ANALOG_TRIGGERS("الأزرار L2/R2 التناظرية", "أزرار L2/R2 بيدك رقمية، فما راح تحس بدرجة الضغط."),
+              STICK_BUTTONS("ضغط العصا (L3/R3)", "يدك ما فيها ضغط العصا L3/R3.")
+          }
+
+          enum class Status { SUPPORTED, UNSUPPORTED, UNKNOWN }
+
+          data class ControllerReport(
+              val deviceName: String,
+              val descriptor: String,
+              val features: Map<Feature, Status>
+          )
+
+          object ControllerCapabilityChecker {
+
+              private const val SONY_VENDOR_ID = 0x054C
+              private val DUALSENSE_PRODUCT_IDS = setOf(0x0CE6, 0x0DF2)
+
+              fun isGamepad(device: InputDevice?): Boolean {
+                  if (device == null) return false
+                  val s = device.sources
+                  return (s and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                      (s and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+              }
+
+              fun check(device: InputDevice): ControllerReport {
+                  val isDualSense = device.vendorId == SONY_VENDOR_ID &&
+                      device.productId in DUALSENSE_PRODUCT_IDS
+
+                  val result = linkedMapOf<Feature, Status>()
+
+                  // الاهتزاز
+                  result[Feature.RUMBLE] = try {
+                      val has = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                          device.vibratorManager.vibratorIds.isNotEmpty()
+                      } else {
+                          @Suppress("DEPRECATION")
+                          device.vibrator.hasVibrator()
+                      }
+                      if (has) Status.SUPPORTED else Status.UNSUPPORTED
+                  } catch (e: Exception) {
+                      Status.UNKNOWN
+                  }
+
+                  // الجايرو: الفحص الموثوق متوفر من أندرويد 12 وفوق
+                  result[Feature.GYRO] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      try {
+                          val sensors = device.sensorManager.getSensorList(Sensor.TYPE_GYROSCOPE)
+                          if (sensors.isNotEmpty()) Status.SUPPORTED else Status.UNSUPPORTED
+                      } catch (e: Exception) {
+                          Status.UNKNOWN
+                      }
+                  } else Status.UNKNOWN
+
+                  // التتش باد
+                  val hasTouchpadSource =
+                      (device.sources and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+                  result[Feature.TOUCHPAD] = when {
+                      hasTouchpadSource -> Status.SUPPORTED
+                      isDualSense -> Status.UNKNOWN
+                      else -> Status.UNSUPPORTED
+                  }
+
+                  // الزناد التكيفي: ما في طريقة نظامية للتأكد، يخص DualSense فقط
+                  result[Feature.ADAPTIVE_TRIGGERS] =
+                      if (isDualSense) Status.UNKNOWN else Status.UNSUPPORTED
+
+                  // L2/R2 تناظرية
+                  val analogL2 = device.getMotionRange(MotionEvent.AXIS_LTRIGGER) != null ||
+                      device.getMotionRange(MotionEvent.AXIS_BRAKE) != null
+                  val analogR2 = device.getMotionRange(MotionEvent.AXIS_RTRIGGER) != null ||
+                      device.getMotionRange(MotionEvent.AXIS_GAS) != null
+                  result[Feature.ANALOG_TRIGGERS] =
+                      if (analogL2 && analogR2) Status.SUPPORTED else Status.UNSUPPORTED
+
+                  // L3 / R3
+                  val keys = device.hasKeys(KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR)
+                  result[Feature.STICK_BUTTONS] = when {
+                      keys.all { it } -> Status.SUPPORTED
+                      keys.any { it } -> Status.UNKNOWN
+                      else -> Status.UNSUPPORTED
+                  }
+
+                  return ControllerReport(device.name ?: "Controller", device.descriptor, result)
+              }
+          }
+
+          /** عرض الملاحظة للمستخدم */
+          object ControllerNotice {
+
+              private const val PREFS = "controller_notice"
+
+              fun shouldShow(context: Context, report: ControllerReport): Boolean {
+                  val hidden = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getBoolean("hide_${report.descriptor}", false)
+                  val hasIssues = report.features.values.any { it != Status.SUPPORTED }
+                  return !hidden && hasIssues
+              }
+
+              fun buildMessage(report: ControllerReport): String = buildString {
+                  for ((feature, status) in report.features) {
+                      when (status) {
+                          Status.SUPPORTED -> append("✅ ${feature.label}\n")
+                          Status.UNSUPPORTED -> append("⚠️ ${feature.missingNote}\n")
+                          Status.UNKNOWN -> append("❔ ${feature.label}: ما قدرنا نتأكد، غالباً غير مدعومة.\n")
+                      }
+                  }
+              }.trim()
+
+              fun show(context: Context, report: ControllerReport) {
+                  if (!shouldShow(context, report)) return
+                  AlertDialog.Builder(context)
+                      .setTitle("اليد: ${report.deviceName}")
+                      .setMessage(buildMessage(report))
+                      .setPositiveButton("تمام", null)
+                      .setNeutralButton("لا تعرضها مرة ثانية") { _, _ ->
+                          context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                              .edit().putBoolean("hide_${report.descriptor}", true).apply()
+                      }
+                      .show()
+              }
+          }
+
+          /** يراقب اتصال الأيدي ويعرض الملاحظة أول ما تتوصل يد */
+          class ControllerWatcher(private val context: Context) : InputManager.InputDeviceListener {
+
+              private val inputManager =
+                  context.getSystemService(Context.INPUT_SERVICE) as InputManager
+
+              fun start() {
+                  inputManager.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
+              }
+
+              fun stop() {
+                  inputManager.unregisterInputDeviceListener(this)
+              }
+
+              /** يفحص الأيدي المتصلة أصلاً قبل فتح التطبيق */
+              fun checkConnected() {
+                  for (id in InputDevice.getDeviceIds()) {
+                      onInputDeviceAdded(id)
+                  }
+              }
+
+              override fun onInputDeviceAdded(deviceId: Int) {
+                  val device = InputDevice.getDevice(deviceId)
+                  if (ControllerCapabilityChecker.isGamepad(device)) {
+                      ControllerNotice.show(context, ControllerCapabilityChecker.check(device!!))
+                  }
+              }
+
+              override fun onInputDeviceRemoved(deviceId: Int) {}
+              override fun onInputDeviceChanged(deviceId: Int) {}
+          }
+          KTEOF
+          cat > /tmp/patch_main.py <<'PYEOF'
+          import pathlib
+          p = pathlib.Path("android/app/src/main/java/com/metallic/chiaki/main/MainActivity.kt")
+          s = p.read_text(encoding="utf-8")
+          a = "import com.metallic.chiaki.common.ext.putRevealExtra"
+          assert a in s
+          s = s.replace(a, a + "\nimport com.metallic.chiaki.controller.ControllerWatcher", 1)
+          old_start = "\toverride fun onStart()\n\t{\n\t\tsuper.onStart()\n\t\tviewModel.discoveryManager.resume()\n\t}"
+          new_start = "\tprivate val controllerWatcher by lazy { ControllerWatcher(this) }\n\n\toverride fun onStart()\n\t{\n\t\tsuper.onStart()\n\t\tviewModel.discoveryManager.resume()\n\t\tcontrollerWatcher.start()\n\t\tcontrollerWatcher.checkConnected()\n\t}"
+          assert old_start in s
+          s = s.replace(old_start, new_start, 1)
+          old_stop = "\t\tviewModel.discoveryManager.pause()\n\t}"
+          new_stop = "\t\tviewModel.discoveryManager.pause()\n\t\tcontrollerWatcher.stop()\n\t}"
+          assert old_stop in s
+          s = s.replace(old_stop, new_stop, 1)
+          p.write_text(s, encoding="utf-8")
+          print("MainActivity patched")
+          PYEOF
+          python3 /tmp/patch_main.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler python3-protobuf ninja-build
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chiaki-apk
+          path: android/app/build/outputs/apk/debug/*.apk
