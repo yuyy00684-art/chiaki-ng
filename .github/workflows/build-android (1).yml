@@ -1,0 +1,1484 @@
+name: Build Android APK
+on: workflow_dispatch
+jobs:
+ build:
+  runs-on: ubuntu-24.04
+  timeout-minutes: 90
+  steps:
+  - uses: actions/checkout@v4
+    with:
+     submodules: recursive
+  - name: Apply changes
+    run: |
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/controller/ControllerCapabilityChecker.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/controller/ControllerCapabilityChecker.kt <<'K0EOF'
+     package com.metallic.chiaki.controller
+     import android.content.Context
+     import android.hardware.Sensor
+     import android.hardware.input.InputManager
+     import android.os.Build
+     import android.os.Handler
+     import android.os.Looper
+     import android.view.InputDevice
+     import android.view.KeyEvent
+     import android.view.MotionEvent
+     import androidx.appcompat.app.AlertDialog
+     enum class Feature(val label: String, val missingNote: String) {
+         RUMBLE("الاهتزاز", "يدك ما تدعم الاهتزاز، فما راح تحس بالارتجاج في اللعبة."),
+         GYRO("الجايرو", "يدك ما تدعم الجايرو، فالألعاب اللي تعتمد على حركة اليد ما راح تشتغل معها."),
+         TOUCHPAD("التتش باد", "يدك ما فيها تتش باد، فالأوامر اللي تعتمد عليه ما راح تحس بها."),
+         ADAPTIVE_TRIGGERS("الزناد التكيفي", "يدك ما تدعم الزناد التكيفي، فما راح تحس بمقاومة الأزرار."),
+         ANALOG_TRIGGERS("الأزرار L2/R2 التناظرية", "أزرار L2/R2 بيدك رقمية، فما راح تحس بدرجة الضغط."),
+         STICK_BUTTONS("ضغط العصا (L3/R3)", "يدك ما فيها ضغط العصا L3/R3.")
+     }
+     enum class Status { SUPPORTED, UNSUPPORTED, UNKNOWN }
+     data class ControllerReport(
+         val deviceName: String,
+         val descriptor: String,
+         val features: Map<Feature, Status>
+     )
+     object ControllerCapabilityChecker {
+         private const val SONY_VENDOR_ID = 0x054C
+         private val DUALSENSE_PRODUCT_IDS = setOf(0x0CE6, 0x0DF2)
+         fun isGamepad(device: InputDevice?): Boolean {
+             if (device == null) return false
+             val s = device.sources
+             return (s and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                 (s and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+         }
+         fun check(device: InputDevice): ControllerReport {
+             val isDualSense = device.vendorId == SONY_VENDOR_ID &&
+                 device.productId in DUALSENSE_PRODUCT_IDS
+             val result = linkedMapOf<Feature, Status>()
+             result[Feature.RUMBLE] = try {
+                 val has = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                     device.vibratorManager.vibratorIds.isNotEmpty()
+                 } else {
+                     @Suppress("DEPRECATION")
+                     device.vibrator.hasVibrator()
+                 }
+                 if (has) Status.SUPPORTED else Status.UNSUPPORTED
+             } catch (e: Exception) {
+                 Status.UNKNOWN
+             }
+             result[Feature.GYRO] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                 try {
+                     val sensors = device.sensorManager.getSensorList(Sensor.TYPE_GYROSCOPE)
+                     if (sensors.isNotEmpty()) Status.SUPPORTED else Status.UNSUPPORTED
+                 } catch (e: Exception) {
+                     Status.UNKNOWN
+                 }
+             } else Status.UNKNOWN
+             val hasTouchpadSource =
+                 (device.sources and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+             result[Feature.TOUCHPAD] = when {
+                 hasTouchpadSource -> Status.SUPPORTED
+                 isDualSense -> Status.UNKNOWN
+                 else -> Status.UNSUPPORTED
+             }
+             result[Feature.ADAPTIVE_TRIGGERS] =
+                 if (isDualSense) Status.UNKNOWN else Status.UNSUPPORTED
+             val analogL2 = device.getMotionRange(MotionEvent.AXIS_LTRIGGER) != null ||
+                 device.getMotionRange(MotionEvent.AXIS_BRAKE) != null
+             val analogR2 = device.getMotionRange(MotionEvent.AXIS_RTRIGGER) != null ||
+                 device.getMotionRange(MotionEvent.AXIS_GAS) != null
+             result[Feature.ANALOG_TRIGGERS] =
+                 if (analogL2 && analogR2) Status.SUPPORTED else Status.UNSUPPORTED
+             val keys = device.hasKeys(KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR)
+             result[Feature.STICK_BUTTONS] = when {
+                 keys.all { it } -> Status.SUPPORTED
+                 keys.any { it } -> Status.UNKNOWN
+                 else -> Status.UNSUPPORTED
+             }
+             return ControllerReport(device.name ?: "Controller", device.descriptor, result)
+         }
+     }
+     object ControllerNotice {
+         private const val PREFS = "controller_notice"
+         fun shouldShow(context: Context, report: ControllerReport): Boolean {
+             val hidden = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                 .getBoolean("hide_${report.descriptor}", false)
+             val hasIssues = report.features.values.any { it != Status.SUPPORTED }
+             return !hidden && hasIssues
+         }
+         fun buildMessage(report: ControllerReport): String = buildString {
+             for ((feature, status) in report.features) {
+                 when (status) {
+                     Status.SUPPORTED -> append("✅ ${feature.label}\n")
+                     Status.UNSUPPORTED -> append("⚠️ ${feature.missingNote}\n")
+                     Status.UNKNOWN -> append("❔ ${feature.label}: ما قدرنا نتأكد، غالباً غير مدعومة.\n")
+                 }
+             }
+         }.trim()
+         fun show(context: Context, report: ControllerReport) {
+             if (!shouldShow(context, report)) return
+             AlertDialog.Builder(context)
+                 .setTitle("اليد: ${report.deviceName}")
+                 .setMessage(buildMessage(report))
+                 .setPositiveButton("تمام", null)
+                 .setNeutralButton("لا تعرضها مرة ثانية") { _, _ ->
+                     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                         .edit().putBoolean("hide_${report.descriptor}", true).apply()
+                 }
+                 .show()
+         }
+     }
+     class ControllerWatcher(private val context: Context) : InputManager.InputDeviceListener {
+         private val inputManager =
+             context.getSystemService(Context.INPUT_SERVICE) as InputManager
+         fun start() {
+             inputManager.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
+         }
+         fun stop() {
+             inputManager.unregisterInputDeviceListener(this)
+         }
+         fun checkConnected() {
+             for (id in InputDevice.getDeviceIds()) {
+                 onInputDeviceAdded(id)
+             }
+         }
+         override fun onInputDeviceAdded(deviceId: Int) {
+             val device = InputDevice.getDevice(deviceId)
+             if (ControllerCapabilityChecker.isGamepad(device)) {
+                 ControllerNotice.show(context, ControllerCapabilityChecker.check(device!!))
+             }
+         }
+         override fun onInputDeviceRemoved(deviceId: Int) {}
+         override fun onInputDeviceChanged(deviceId: Int) {}
+     }
+     K0EOF
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/home/AppearanceActivity.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/home/AppearanceActivity.kt <<'K1EOF'
+     package com.metallic.chiaki.home
+     import android.app.Activity
+     import android.app.AlertDialog
+     import android.content.Intent
+     import android.graphics.Bitmap
+     import android.graphics.Color
+     import android.net.Uri
+     import android.os.Bundle
+     import android.provider.OpenableColumns
+     import android.text.InputType
+     import android.util.TypedValue
+     import android.view.View
+     import android.view.ViewGroup
+     import android.widget.EditText
+     import android.widget.FrameLayout
+     import android.widget.HorizontalScrollView
+     import android.widget.LinearLayout
+     import android.widget.ScrollView
+     import android.widget.Switch
+     import android.widget.TextView
+     import android.widget.Toast
+     class AppearanceActivity: Activity()
+     {
+      private val reqImage = 101
+      private val reqSound = 102
+      private lateinit var store: UiStore
+      private lateinit var bg: BackgroundView
+      private lateinit var column: LinearLayout
+      private var imageBitmap: Bitmap? = null
+      private var imageFor: String? = null
+      override fun onCreate(savedInstanceState: Bundle?)
+      {
+       super.onCreate(savedInstanceState)
+       store = UiStore(this)
+       bg = BackgroundView(this)
+       val scrim = View(this)
+       scrim.setBackgroundColor(0x99000000.toInt())
+       val scroll = ScrollView(this)
+       column = LinearLayout(this)
+       column.orientation = LinearLayout.VERTICAL
+       column.setPadding(dp(16), dp(20), dp(16), dp(32))
+       scroll.addView(column, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+       val root = FrameLayout(this)
+       val mp = ViewGroup.LayoutParams.MATCH_PARENT
+       root.addView(bg, FrameLayout.LayoutParams(mp, mp))
+       root.addView(scrim, FrameLayout.LayoutParams(mp, mp))
+       root.addView(scroll, FrameLayout.LayoutParams(mp, mp))
+       setContentView(root)
+       render()
+      }
+      private fun text(t: String, sp: Float, bold: Boolean = false, alpha: Int = 255): TextView
+      {
+       val v = TextView(this)
+       v.text = t
+       v.setTextColor(withAlpha(Color.WHITE, alpha))
+       v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+       if(bold)
+        v.typeface = android.graphics.Typeface.DEFAULT_BOLD
+       return v
+      }
+      private fun chip(label: String, selected: Boolean, accent: Int, onClick: () -> Unit, onLong: (() -> Unit)? = null): TextView
+      {
+       val v = TextView(this)
+       v.text = label
+       v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+       v.setPadding(dp(16), dp(10), dp(16), dp(10))
+       if(selected)
+       {
+        v.setTextColor(if(isLight(accent)) Color.BLACK else Color.WHITE)
+        v.setRounded(withAlpha(accent, 235), accent, 20, 0)
+       }
+       else
+       {
+        v.setTextColor(Color.WHITE)
+        v.setRounded(0x33FFFFFF, 0x66FFFFFF, 20, 1)
+       }
+       v.setOnClickListener { onClick() }
+       if(onLong != null)
+        v.setOnLongClickListener { onLong(); true }
+       return v
+      }
+      private class ChipSpec(val label: String, val selected: Boolean, val onClick: () -> Unit, val onLong: (() -> Unit)? = null)
+      private fun section(title: String, chips: List<ChipSpec>, accent: Int)
+      {
+       val t = text(title, 16f, true)
+       val tp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+       tp.topMargin = dp(20)
+       column.addView(t, tp)
+       val scroll = HorizontalScrollView(this)
+       scroll.isHorizontalScrollBarEnabled = false
+       val row = LinearLayout(this)
+       row.orientation = LinearLayout.HORIZONTAL
+       for(c in chips)
+       {
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.setMargins(0, dp(8), dp(8), dp(4))
+        row.addView(chip(c.label, c.selected, accent, c.onClick, c.onLong), lp)
+       }
+       scroll.addView(row)
+       column.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+      }
+      private fun render()
+      {
+       val s = store.active()
+       val accent = s.theme.accent
+       applyBackground(s)
+       column.removeAllViews()
+       column.addView(text(tr("Appearance", "المظهر"), 24f, true))
+       column.addView(text(tr(
+        "Mix any layout, background and colors. Music and images come from your own files.",
+        "ركّب أي شكل وخلفية وألوان. الموسيقى والصور من ملفاتك أنت."), 13f, false, 190))
+       val presets = ArrayList<ChipSpec>()
+       for(p in UiStore.builtIn)
+        presets.add(ChipSpec(p.name, matches(p, s), { store.apply(p); render() }))
+       for(p in store.customPresets())
+        presets.add(ChipSpec("★ " + p.name, matches(p, s), { store.apply(p); render() }, { confirmDelete(p) }))
+       presets.add(ChipSpec(tr("+ Save current", "+ احفظ الحالية"), false, { askName() }))
+       section(tr("Presets (long-press ★ to delete)", "واجهات جاهزة (ضغطة مطولة على ★ للحذف)"), presets, accent)
+       section(tr("Layout", "الشكل"),
+        HomeLayout.values().map { l -> ChipSpec(l.title, s.layout == l, { store.setLayout(l); render() }) }, accent)
+       section(tr("Background", "الخلفية"),
+        BackgroundKind.values().map { k ->
+         ChipSpec(k.title, s.background == k, {
+          if(k == BackgroundKind.IMAGE)
+           pick("image/*", reqImage)
+          else
+          {
+           store.setBackground(k)
+           render()
+          }
+         })
+        }, accent)
+       section(tr("Colors", "الألوان"),
+        ThemeColors.all.map { c -> ChipSpec(c.title, s.theme.id == c.id, { store.setTheme(c); render() }) }, accent)
+       val soundName = s.soundUri?.let { displayName(Uri.parse(it)) }
+       section(tr("Music", "الموسيقى"), listOf(
+        ChipSpec(tr("Choose file…", "اختر ملف…"), false, { pick("audio/*", reqSound) }),
+        ChipSpec(tr("None", "بدون"), s.soundUri == null, { store.setSound(null); render() })
+       ), accent)
+       if(soundName != null)
+        column.addView(text(soundName, 13f, false, 190))
+       val sw = Switch(this)
+       sw.text = tr("Play music on the home screen", "تشغيل الموسيقى بالشاشة الرئيسية")
+       sw.setTextColor(Color.WHITE)
+       sw.isChecked = s.soundEnabled
+       sw.setOnCheckedChangeListener { _, checked -> store.setSoundEnabled(checked) }
+       val swp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+       swp.topMargin = dp(12)
+       column.addView(sw, swp)
+      }
+      private fun matches(p: UiPreset, s: ActiveStyle) =
+       p.layout == s.layout && p.background == s.background && p.themeId == s.theme.id
+      private fun applyBackground(s: ActiveStyle)
+      {
+       val uri = s.imageUri
+       if(s.background == BackgroundKind.IMAGE && uri != null)
+       {
+        if(imageFor == uri && imageBitmap != null)
+        {
+         bg.setStyle(s.background, s.theme, imageBitmap)
+         return
+        }
+        bg.setStyle(BackgroundKind.GRADIENT, s.theme, null)
+        ImageLoader.load(this, uri, 1080, 1920) { bmp ->
+         imageBitmap = bmp
+         imageFor = uri
+         val cur = store.active()
+         bg.setStyle(if(bmp != null) cur.background else BackgroundKind.GRADIENT, cur.theme, bmp)
+        }
+       }
+       else
+        bg.setStyle(s.background, s.theme, null)
+      }
+      private fun pick(mime: String, code: Int)
+      {
+       val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+       i.addCategory(Intent.CATEGORY_OPENABLE)
+       i.type = mime
+       i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+       try
+       {
+        startActivityForResult(i, code)
+       }
+       catch(e: Exception)
+       {
+        Toast.makeText(this, tr("No file picker found", "ما لقيت أداة اختيار ملفات"), Toast.LENGTH_SHORT).show()
+       }
+      }
+      @Deprecated("Deprecated in Java")
+      override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?)
+      {
+       super.onActivityResult(requestCode, resultCode, data)
+       if(resultCode != RESULT_OK)
+        return
+       val uri = data?.data ?: return
+       try
+       {
+        contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+       }
+       catch(e: Exception)
+       {
+       }
+       when(requestCode)
+       {
+        reqImage ->
+        {
+         store.setImage(uri.toString())
+         store.setBackground(BackgroundKind.IMAGE)
+        }
+        reqSound ->
+        {
+         store.setSound(uri.toString())
+         store.setSoundEnabled(true)
+        }
+       }
+       render()
+      }
+      private fun displayName(uri: Uri): String
+      {
+       try
+       {
+        contentResolver.query(uri, null, null, null, null)?.use { c ->
+         val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+         if(idx >= 0 && c.moveToFirst())
+          return c.getString(idx)
+        }
+       }
+       catch(e: Exception)
+       {
+       }
+       return uri.lastPathSegment ?: ""
+      }
+      private fun askName()
+      {
+       val input = EditText(this)
+       input.inputType = InputType.TYPE_CLASS_TEXT
+       input.hint = tr("Preset name", "اسم الواجهة")
+       AlertDialog.Builder(this)
+        .setTitle(tr("Save current style", "حفظ الأسلوب الحالي"))
+        .setView(input)
+        .setPositiveButton(tr("Save", "حفظ")) { _, _ ->
+         val name = input.text.toString().trim()
+         if(name.isNotEmpty())
+         {
+          store.saveCurrentAs(name)
+          render()
+         }
+        }
+        .setNegativeButton(tr("Cancel", "إلغاء"), null)
+        .show()
+      }
+      private fun confirmDelete(p: UiPreset)
+      {
+       AlertDialog.Builder(this)
+        .setTitle(tr("Delete \"${p.name}\"?", "حذف \"${p.name}\"؟"))
+        .setPositiveButton(tr("Delete", "حذف")) { _, _ ->
+         store.deleteCustom(p.id)
+         render()
+        }
+        .setNegativeButton(tr("Cancel", "إلغاء"), null)
+        .show()
+      }
+     }
+     K1EOF
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/home/BackgroundView.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/home/BackgroundView.kt <<'K2EOF'
+     package com.metallic.chiaki.home
+     import android.content.Context
+     import android.graphics.Bitmap
+     import android.graphics.Canvas
+     import android.graphics.LinearGradient
+     import android.graphics.Paint
+     import android.graphics.Path
+     import android.graphics.RadialGradient
+     import android.graphics.Rect
+     import android.graphics.Shader
+     import android.view.View
+     import java.util.Random
+     import kotlin.math.max
+     import kotlin.math.sin
+     class BackgroundView(context: Context): View(context)
+     {
+      private class Bubble(val x: Float, val y: Float, val r: Float, val speed: Float)
+      private var kind = BackgroundKind.WAVES
+      private var colors = ThemeColors.all[1]
+      private var bitmap: Bitmap? = null
+      private var gradient: LinearGradient? = null
+      private var animated = false
+      private val startTime = System.nanoTime()
+      private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+      private val path = Path()
+      private val bubbles = ArrayList<Bubble>()
+      private val srcRect = Rect()
+      private val dstRect = Rect()
+      fun setStyle(kind: BackgroundKind, colors: ThemeColors, bitmap: Bitmap?)
+      {
+       this.kind = kind
+       this.colors = colors
+       this.bitmap = bitmap
+       rebuildGradient()
+       invalidate()
+      }
+      private fun rebuildGradient()
+      {
+       gradient = if(height > 0)
+        LinearGradient(0f, 0f, 0f, height.toFloat(), colors.top, colors.bottom, Shader.TileMode.CLAMP)
+       else
+        null
+      }
+      override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int)
+      {
+       super.onSizeChanged(w, h, oldw, oldh)
+       rebuildGradient()
+       bubbles.clear()
+       val rnd = Random(7)
+       for(i in 0 until 18)
+        bubbles.add(Bubble(rnd.nextFloat() * w, rnd.nextFloat() * h, context.dp(8) + rnd.nextFloat() * context.dp(36), 0.03f + rnd.nextFloat() * 0.05f))
+      }
+      override fun onAttachedToWindow()
+      {
+       super.onAttachedToWindow()
+       animated = true
+       invalidate()
+      }
+      override fun onDetachedFromWindow()
+      {
+       animated = false
+       super.onDetachedFromWindow()
+      }
+      override fun onDraw(canvas: Canvas)
+      {
+       val w = width.toFloat()
+       val h = height.toFloat()
+       val t = (System.nanoTime() - startTime) / 1e9f
+       val bmp = bitmap
+       if(kind == BackgroundKind.IMAGE && bmp != null)
+       {
+        val scale = max(w / bmp.width, h / bmp.height)
+        val srcW = (w / scale).toInt()
+        val srcH = (h / scale).toInt()
+        val left = (bmp.width - srcW) / 2
+        val top = (bmp.height - srcH) / 2
+        srcRect.set(left, top, left + srcW, top + srcH)
+        dstRect.set(0, 0, width, height)
+        canvas.drawBitmap(bmp, srcRect, dstRect, null)
+        paint.shader = null
+        paint.style = Paint.Style.FILL
+        paint.color = 0x55000000
+        canvas.drawRect(0f, 0f, w, h, paint)
+        return
+       }
+       paint.style = Paint.Style.FILL
+       paint.shader = gradient
+       paint.color = colors.top
+       canvas.drawRect(0f, 0f, w, h, paint)
+       paint.shader = null
+       when(kind)
+       {
+        BackgroundKind.WAVES -> drawWaves(canvas, w, h, t)
+        BackgroundKind.AURORA -> drawAurora(canvas, w, h, t)
+        BackgroundKind.BUBBLES -> drawBubbles(canvas, h, t)
+        else -> {}
+       }
+       if(animated && kind != BackgroundKind.GRADIENT)
+        postInvalidateOnAnimation()
+      }
+      private fun drawWaves(canvas: Canvas, w: Float, h: Float, t: Float)
+      {
+       for(i in 0 until 4)
+       {
+        path.reset()
+        path.moveTo(0f, h)
+        var x = 0f
+        while(x <= w)
+        {
+         val y = h * (0.45f + 0.1f * i) + sin(x * 0.008f * (1f + 0.3f * i) + t * (0.5f + 0.25f * i) + i * 1.7f) * h * 0.04f
+         path.lineTo(x, y)
+         x += 12f
+        }
+        path.lineTo(w, h)
+        path.close()
+        paint.color = withAlpha(colors.accent, 30 + i * 12)
+        canvas.drawPath(path, paint)
+       }
+      }
+      private fun drawAurora(canvas: Canvas, w: Float, h: Float, t: Float)
+      {
+       val r = max(w, h) * 0.55f
+       for(i in 0 until 3)
+       {
+        val cx = w * (0.5f + 0.35f * sin(t * 0.15f + i * 2f))
+        val cy = h * (0.45f + 0.25f * sin(t * 0.11f + i * 3f))
+        paint.shader = RadialGradient(cx, cy, r, withAlpha(colors.accent, 90), withAlpha(colors.accent, 0), Shader.TileMode.CLAMP)
+        canvas.drawCircle(cx, cy, r, paint)
+       }
+       paint.shader = null
+      }
+      private fun drawBubbles(canvas: Canvas, h: Float, t: Float)
+      {
+       for(b in bubbles)
+       {
+        val yy = (((b.y - b.speed * h * t) % h) + h) % h
+        val xx = b.x + sin(t * 0.5f + b.r) * 10f
+        paint.style = Paint.Style.FILL
+        paint.color = withAlpha(colors.accent, 35)
+        canvas.drawCircle(xx, yy, b.r, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f
+        paint.color = withAlpha(colors.accent, 90)
+        canvas.drawCircle(xx, yy, b.r, paint)
+       }
+       paint.style = Paint.Style.FILL
+      }
+     }
+     K2EOF
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/home/HomeActivity.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/home/HomeActivity.kt <<'K3EOF'
+     package com.metallic.chiaki.home
+     import android.app.Activity
+     import android.content.Intent
+     import android.graphics.Bitmap
+     import android.graphics.Color
+     import android.media.AudioAttributes
+     import android.media.MediaPlayer
+     import android.net.Uri
+     import android.os.Bundle
+     import android.util.TypedValue
+     import android.view.Gravity
+     import android.view.View
+     import android.view.ViewGroup
+     import android.widget.FrameLayout
+     import android.widget.HorizontalScrollView
+     import android.widget.LinearLayout
+     import android.widget.ScrollView
+     import android.widget.TextClock
+     import android.widget.TextView
+     import com.metallic.chiaki.main.MainActivity
+     import com.metallic.chiaki.settings.SettingsActivity
+     class HomeActivity: Activity()
+     {
+      private class HomeItem(val emoji: String, val label: String, val action: () -> Unit)
+      private lateinit var store: UiStore
+      private lateinit var bg: BackgroundView
+      private lateinit var content: FrameLayout
+      private var player: MediaPlayer? = null
+      private var imageBitmap: Bitmap? = null
+      private var imageFor: String? = null
+      override fun onCreate(savedInstanceState: Bundle?)
+      {
+       super.onCreate(savedInstanceState)
+       store = UiStore(this)
+       bg = BackgroundView(this)
+       content = FrameLayout(this)
+       val root = FrameLayout(this)
+       root.addView(bg, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+       root.addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+       setContentView(root)
+      }
+      override fun onResume()
+      {
+       super.onResume()
+       rebuild()
+       startMusic()
+      }
+      override fun onPause()
+      {
+       stopMusic()
+       super.onPause()
+      }
+      private fun items(): List<HomeItem> = listOf(
+       HomeItem("🎮", "Remote Play") { startActivity(Intent(this, MainActivity::class.java)) },
+       HomeItem("⚙️", tr("Settings", "الإعدادات")) { startActivity(Intent(this, SettingsActivity::class.java)) },
+       HomeItem("📶", tr("Connection", "الاتصال")) { startActivity(Intent(this, QualityActivity::class.java)) },
+       HomeItem("🎨", tr("Appearance", "المظهر")) { startActivity(Intent(this, AppearanceActivity::class.java)) }
+      )
+      private fun rebuild()
+      {
+       val s = store.active()
+       applyBackground(s)
+       content.removeAllViews()
+       content.addView(topBar(s), FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+       when(s.layout)
+       {
+        HomeLayout.CROSSBAR -> content.addView(crossBar(s), centered())
+        HomeLayout.TILES -> content.addView(tiles(s), centered())
+        HomeLayout.LIST -> content.addView(list(s), FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+       }
+      }
+      private fun centered() = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL)
+      private fun applyBackground(s: ActiveStyle)
+      {
+       val uri = s.imageUri
+       if(s.background == BackgroundKind.IMAGE && uri != null)
+       {
+        if(imageFor == uri && imageBitmap != null)
+        {
+         bg.setStyle(s.background, s.theme, imageBitmap)
+         return
+        }
+        bg.setStyle(BackgroundKind.GRADIENT, s.theme, null)
+        ImageLoader.load(this, uri, 1080, 1920) { bmp ->
+         imageBitmap = bmp
+         imageFor = uri
+         val cur = store.active()
+         bg.setStyle(if(bmp != null) cur.background else BackgroundKind.GRADIENT, cur.theme, bmp)
+        }
+       }
+       else
+        bg.setStyle(s.background, s.theme, null)
+      }
+      private fun topBar(s: ActiveStyle): View
+      {
+       val bar = LinearLayout(this)
+       bar.orientation = LinearLayout.HORIZONTAL
+       bar.gravity = Gravity.CENTER_VERTICAL
+       bar.setPadding(dp(20), dp(16), dp(20), dp(8))
+       val title = TextView(this)
+       title.text = "Chiaki"
+       title.setTextColor(s.theme.text)
+       title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+       title.typeface = android.graphics.Typeface.DEFAULT_BOLD
+       bar.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+       val clock = TextClock(this)
+       clock.format24Hour = "HH:mm"
+       clock.format12Hour = "hh:mm a"
+       clock.setTextColor(s.theme.text)
+       clock.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+       bar.addView(clock, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+       return bar
+      }
+      private fun label(text: String, s: ActiveStyle, sp: Float, bold: Boolean = false): TextView
+      {
+       val t = TextView(this)
+       t.text = text
+       t.setTextColor(s.theme.text)
+       t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+       if(bold)
+        t.typeface = android.graphics.Typeface.DEFAULT_BOLD
+       return t
+      }
+      private fun crossBar(s: ActiveStyle): View
+      {
+       val scroll = HorizontalScrollView(this)
+       scroll.isHorizontalScrollBarEnabled = false
+       val row = LinearLayout(this)
+       row.orientation = LinearLayout.HORIZONTAL
+       row.gravity = Gravity.CENTER_VERTICAL
+       row.setPadding(dp(24), 0, dp(24), 0)
+       for(item in items())
+       {
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.gravity = Gravity.CENTER_HORIZONTAL
+        val icon = TextView(this)
+        icon.text = item.emoji
+        icon.gravity = Gravity.CENTER
+        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+        icon.background = ovalBg(withAlpha(s.theme.accent, 60), withAlpha(s.theme.accent, 200), dp(2))
+        col.addView(icon, LinearLayout.LayoutParams(dp(76), dp(76)))
+        val l = label(item.label, s, 14f)
+        l.gravity = Gravity.CENTER
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.topMargin = dp(8)
+        col.addView(l, lp)
+        col.setOnClickListener { item.action() }
+        val cp = LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT)
+        row.addView(col, cp)
+       }
+       scroll.addView(row)
+       return scroll
+      }
+      private fun tiles(s: ActiveStyle): View
+      {
+       val scroll = HorizontalScrollView(this)
+       scroll.isHorizontalScrollBarEnabled = false
+       val row = LinearLayout(this)
+       row.orientation = LinearLayout.HORIZONTAL
+       row.setPadding(dp(16), dp(8), dp(16), dp(8))
+       for(item in items())
+       {
+        val tile = LinearLayout(this)
+        tile.orientation = LinearLayout.VERTICAL
+        tile.gravity = Gravity.CENTER
+        tile.setRounded(withAlpha(s.theme.accent, 70), withAlpha(s.theme.accent, 170), 18, 2)
+        val icon = TextView(this)
+        icon.text = item.emoji
+        icon.gravity = Gravity.CENTER
+        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 46f)
+        tile.addView(icon, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val l = label(item.label, s, 16f, true)
+        l.gravity = Gravity.CENTER
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.topMargin = dp(12)
+        tile.addView(l, lp)
+        tile.setOnClickListener { item.action() }
+        val tp = LinearLayout.LayoutParams(dp(150), dp(200))
+        tp.setMargins(dp(8), 0, dp(8), 0)
+        row.addView(tile, tp)
+       }
+       scroll.addView(row)
+       return scroll
+      }
+      private fun list(s: ActiveStyle): View
+      {
+       val scroll = ScrollView(this)
+       val col = LinearLayout(this)
+       col.orientation = LinearLayout.VERTICAL
+       col.setPadding(dp(20), dp(72), dp(20), dp(24))
+       for(item in items())
+       {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(dp(20), 0, dp(20), 0)
+        row.setRounded(withAlpha(s.theme.accent, 60), withAlpha(s.theme.accent, 160), 20, 2)
+        val icon = TextView(this)
+        icon.text = item.emoji
+        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+        row.addView(icon, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val l = label(item.label, s, 18f, true)
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.marginStart = dp(16)
+        row.addView(l, lp)
+        row.setOnClickListener { item.action() }
+        val rp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(76))
+        rp.bottomMargin = dp(12)
+        col.addView(row, rp)
+       }
+       scroll.addView(col)
+       return scroll
+      }
+      private fun startMusic()
+      {
+       stopMusic()
+       val s = store.active()
+       val uri = s.soundUri
+       if(!s.soundEnabled || uri == null)
+        return
+       try
+       {
+        val mp = MediaPlayer()
+        mp.setAudioAttributes(AudioAttributes.Builder()
+         .setUsage(AudioAttributes.USAGE_MEDIA)
+         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+         .build())
+        mp.setDataSource(this, Uri.parse(uri))
+        mp.isLooping = true
+        mp.setVolume(0.6f, 0.6f)
+        mp.setOnPreparedListener { it.start() }
+        mp.setOnErrorListener { p, _, _ -> p.release(); player = null; true }
+        mp.prepareAsync()
+        player = mp
+       }
+       catch(e: Exception)
+       {
+        player = null
+       }
+      }
+      private fun stopMusic()
+      {
+       try
+       {
+        player?.release()
+       }
+       catch(e: Exception)
+       {
+       }
+       player = null
+      }
+     }
+     K3EOF
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/home/LagIndicator.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/home/LagIndicator.kt <<'K4EOF'
+     package com.metallic.chiaki.home
+     import android.app.Activity
+     import android.content.Context
+     import android.graphics.Color
+     import android.util.TypedValue
+     import android.view.Gravity
+     import android.view.ViewGroup
+     import android.widget.FrameLayout
+     import android.widget.TextView
+     object LagIndicator
+     {
+      fun attach(activity: Activity, root: ViewGroup, stat: () -> LongArray?)
+      {
+       val prefs = activity.getSharedPreferences(activity.packageName + "_preferences", Context.MODE_PRIVATE)
+       if(!prefs.getBoolean("lag_indicator", true))
+        return
+       val tv = TextView(activity)
+       tv.setTextColor(Color.WHITE)
+       tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+       tv.setPadding(activity.dp(10), activity.dp(4), activity.dp(10), activity.dp(4))
+       tv.setRounded(0x99000000.toInt(), 0, 12)
+       tv.text = "●"
+       val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+       lp.topMargin = activity.dp(6)
+       root.addView(tv, lp)
+       tv.post(Ticker(tv, stat))
+      }
+      private class Ticker(val tv: TextView, val stat: () -> LongArray?): Runnable
+      {
+       var lastFrames = 0L
+       var lastLost = 0L
+       var first = true
+       override fun run()
+       {
+        val s = stat()
+        if(s != null)
+        {
+         if(!first)
+          update(s[0] - lastFrames, s[1] - lastLost)
+         lastFrames = s[0]
+         lastLost = s[1]
+         first = false
+        }
+        else
+         first = true
+        if(tv.isAttachedToWindow)
+         tv.postDelayed(this, 1000)
+       }
+       fun update(frames: Long, lost: Long)
+       {
+        if(frames <= 0)
+        {
+         set(0xFFF44336.toInt(), tr("No video", "لا صورة"))
+         return
+        }
+        val lossPct = lost * 100.0 / (frames + lost)
+        when
+        {
+         lost == 0L && frames >= 25 -> set(0xFF4CAF50.toInt(), tr("Smooth", "سلس") + "  $frames fps")
+         lossPct < 3.0 && frames >= 20 -> set(0xFFFFC107.toInt(), tr("Minor lag", "لاج بسيط") + "  $frames fps")
+         else -> set(0xFFF44336.toInt(), tr("Lag", "لاج") + "  $frames fps, " + tr("lost", "ضايع") + " $lost")
+        }
+       }
+       fun set(color: Int, text: String)
+       {
+        tv.text = "● $text"
+        tv.setTextColor(color)
+       }
+      }
+     }
+     K4EOF
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/home/QualityActivity.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/home/QualityActivity.kt <<'K5EOF'
+     package com.metallic.chiaki.home
+     import android.app.Activity
+     import android.graphics.Bitmap
+     import android.graphics.Color
+     import android.os.Bundle
+     import android.util.TypedValue
+     import android.view.View
+     import android.view.ViewGroup
+     import android.widget.Button
+     import android.widget.FrameLayout
+     import android.widget.LinearLayout
+     import android.widget.ScrollView
+     import android.widget.TextView
+     import android.widget.Toast
+     import java.net.HttpURLConnection
+     import java.net.URL
+     class QualityActivity: Activity()
+     {
+      private class Rec(val res: String, val fps: String)
+      private lateinit var store: UiStore
+      private lateinit var bg: BackgroundView
+      private lateinit var current: TextView
+      private lateinit var result: TextView
+      private lateinit var recText: TextView
+      private lateinit var startBtn: Button
+      private lateinit var applyBtn: Button
+      private var rec: Rec? = null
+      private val prefs get() = getSharedPreferences("$packageName" + "_preferences", MODE_PRIVATE)
+      override fun onCreate(savedInstanceState: Bundle?)
+      {
+       super.onCreate(savedInstanceState)
+       store = UiStore(this)
+       bg = BackgroundView(this)
+       val s = store.active()
+       bg.setStyle(if(s.background == BackgroundKind.IMAGE) BackgroundKind.GRADIENT else s.background, s.theme, null)
+       val scrim = View(this)
+       scrim.setBackgroundColor(0x99000000.toInt())
+       val col = LinearLayout(this)
+       col.orientation = LinearLayout.VERTICAL
+       col.setPadding(dp(20), dp(24), dp(20), dp(32))
+       col.addView(label(tr("Connection & quality", "الاتصال والجودة"), 24f, true))
+       col.addView(label(tr(
+        "Tests your internet speed and suggests a stream resolution.",
+        "يفحص سرعة الإنترنت ويقترح دقة البث المناسبة."), 13f, false, 190))
+       current = label("", 15f)
+       col.addView(current, lp(top = 20))
+       startBtn = Button(this)
+       startBtn.text = tr("Start test", "ابدأ الفحص")
+       startBtn.setOnClickListener { startTest() }
+       col.addView(startBtn, lp(top = 16))
+       result = label("", 16f)
+       col.addView(result, lp(top = 16))
+       recText = label("", 18f, true)
+       col.addView(recText, lp(top = 8))
+       applyBtn = Button(this)
+       applyBtn.text = tr("Apply recommended", "طبّق الموصى به")
+       applyBtn.visibility = View.GONE
+       applyBtn.setOnClickListener { applyRecommended() }
+       col.addView(applyBtn, lp(top = 12))
+       col.addView(label(tr(
+        "Note: this measures your phone's internet speed. At home, the Wi-Fi link to the console matters most; away from home, your home upload speed is the limit.",
+        "ملاحظة: الفحص يقيس سرعة إنترنت جوالك. بالبيت الأهم هو اتصال الواي فاي مع البلايستيشن، وخارج البيت الحد هو سرعة رفع إنترنت بيتك."), 12f, false, 170), lp(top = 24))
+       val scroll = ScrollView(this)
+       scroll.addView(col, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+       val root = FrameLayout(this)
+       val mp = ViewGroup.LayoutParams.MATCH_PARENT
+       root.addView(bg, FrameLayout.LayoutParams(mp, mp))
+       root.addView(scrim, FrameLayout.LayoutParams(mp, mp))
+       root.addView(scroll, FrameLayout.LayoutParams(mp, mp))
+       setContentView(root)
+       showCurrent()
+      }
+      private fun lp(top: Int): LinearLayout.LayoutParams
+      {
+       val p = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+       p.topMargin = dp(top)
+       return p
+      }
+      private fun label(t: String, sp: Float, bold: Boolean = false, alpha: Int = 255): TextView
+      {
+       val v = TextView(this)
+       v.text = t
+       v.setTextColor(withAlpha(Color.WHITE, alpha))
+       v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+       if(bold)
+        v.typeface = android.graphics.Typeface.DEFAULT_BOLD
+       return v
+      }
+      private fun showCurrent()
+      {
+       val res = prefs.getString("stream_resolution", "720p")
+       val fps = prefs.getString("stream_fps", "60")
+       current.text = tr("Current setting: $res / $fps fps", "الإعداد الحالي: $res / $fps إطار")
+      }
+      private fun startTest()
+      {
+       startBtn.isEnabled = false
+       applyBtn.visibility = View.GONE
+       recText.text = ""
+       result.text = tr("Testing… about 10 seconds", "جاري الفحص… حوالي 10 ثواني")
+       Thread {
+        val latency = measureLatency()
+        val mbps = measureDownload()
+        runOnUiThread { showResult(latency, mbps) }
+       }.start()
+      }
+      private fun measureLatency(): Long
+      {
+       var best = Long.MAX_VALUE
+       for(i in 0 until 3)
+       {
+        try
+        {
+         val t0 = System.nanoTime()
+         val c = URL("https://speed.cloudflare.com/__down?bytes=100").openConnection() as HttpURLConnection
+         c.connectTimeout = 5000
+         c.readTimeout = 5000
+         c.inputStream.use { it.readBytes() }
+         c.disconnect()
+         val ms = (System.nanoTime() - t0) / 1_000_000
+         if(ms < best)
+          best = ms
+        }
+        catch(e: Exception)
+        {
+        }
+       }
+       return if(best == Long.MAX_VALUE) -1 else best
+      }
+      private fun measureDownload(): Double
+      {
+       try
+       {
+        val c = URL("https://speed.cloudflare.com/__down?bytes=25000000").openConnection() as HttpURLConnection
+        c.connectTimeout = 5000
+        c.readTimeout = 8000
+        val t0 = System.nanoTime()
+        var total = 0L
+        val buf = ByteArray(65536)
+        c.inputStream.use { input ->
+         while(true)
+         {
+          val n = input.read(buf)
+          if(n < 0)
+           break
+          total += n
+          if((System.nanoTime() - t0) / 1e9 > 6.0)
+           break
+         }
+        }
+        c.disconnect()
+        val sec = (System.nanoTime() - t0) / 1e9
+        return if(total <= 0 || sec <= 0.0) -1.0 else total * 8.0 / sec / 1e6
+       }
+       catch(e: Exception)
+       {
+        return -1.0
+       }
+      }
+      private fun showResult(latency: Long, mbps: Double)
+      {
+       startBtn.isEnabled = true
+       if(mbps < 0)
+       {
+        result.text = tr("Test failed. Check your internet connection and try again.", "فشل الفحص. تأكد من اتصال الإنترنت وجرّب مرة ثانية.")
+        return
+       }
+       val lat = if(latency >= 0) "$latency ms" else "?"
+       result.text = tr("Speed: %.1f Mbps   Latency: %s".format(mbps, lat), "السرعة: %.1f ميجابت/ث   التأخير: %s".format(mbps, lat))
+       var tier = when
+       {
+        mbps >= 30 -> 3
+        mbps >= 18 -> 2
+        mbps >= 8 -> 1
+        else -> 0
+       }
+       if(latency > 120 && tier > 0)
+        tier--
+       val res = listOf("360p", "540p", "720p", "1080p")[tier]
+       val fps = if(tier >= 1 && (latency in 0..100)) "60" else "30"
+       rec = Rec(res, fps)
+       recText.text = tr("Recommended: $res / $fps fps", "الموصى به: $res / $fps إطار")
+       applyBtn.visibility = View.VISIBLE
+      }
+      private fun applyRecommended()
+      {
+       val r = rec ?: return
+       prefs.edit()
+        .putString("stream_resolution", r.res)
+        .putString("stream_fps", r.fps)
+        .putInt("stream_bitrate", 0)
+        .apply()
+       showCurrent()
+       Toast.makeText(this, tr("Saved", "تم الحفظ"), Toast.LENGTH_SHORT).show()
+      }
+     }
+     K5EOF
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/home/Ui.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/home/Ui.kt <<'K6EOF'
+     package com.metallic.chiaki.home
+     import android.content.Context
+     import android.graphics.Bitmap
+     import android.graphics.BitmapFactory
+     import android.graphics.Color
+     import android.graphics.drawable.GradientDrawable
+     import android.net.Uri
+     import android.os.Handler
+     import android.os.Looper
+     import android.view.View
+     fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+     fun withAlpha(color: Int, alpha: Int): Int = (color and 0x00FFFFFF) or (alpha shl 24)
+     fun isLight(color: Int): Boolean =
+      (0.299 * Color.red(color) + 0.587 * Color.green(color) + 0.114 * Color.blue(color)) / 255.0 > 0.6
+     fun roundedBg(fill: Int, stroke: Int, radiusPx: Float, strokePx: Int = 0): GradientDrawable
+     {
+      val d = GradientDrawable()
+      d.shape = GradientDrawable.RECTANGLE
+      d.cornerRadius = radiusPx
+      d.setColor(fill)
+      if(strokePx > 0)
+       d.setStroke(strokePx, stroke)
+      return d
+     }
+     fun ovalBg(fill: Int, stroke: Int, strokePx: Int): GradientDrawable
+     {
+      val d = GradientDrawable()
+      d.shape = GradientDrawable.OVAL
+      d.setColor(fill)
+      d.setStroke(strokePx, stroke)
+      return d
+     }
+     object ImageLoader
+     {
+      fun load(context: Context, uriString: String, reqW: Int, reqH: Int, cb: (Bitmap?) -> Unit)
+      {
+       val app = context.applicationContext
+       Thread {
+        var bmp: Bitmap? = null
+        try
+        {
+         val uri = Uri.parse(uriString)
+         val bounds = BitmapFactory.Options()
+         bounds.inJustDecodeBounds = true
+         app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+         var sample = 1
+         while(bounds.outWidth / (sample * 2) >= reqW && bounds.outHeight / (sample * 2) >= reqH)
+          sample *= 2
+         val opts = BitmapFactory.Options()
+         opts.inSampleSize = sample
+         app.contentResolver.openInputStream(uri)?.use { bmp = BitmapFactory.decodeStream(it, null, opts) }
+        }
+        catch(e: Exception)
+        {
+         bmp = null
+        }
+        val result = bmp
+        Handler(Looper.getMainLooper()).post { cb(result) }
+       }.start()
+      }
+     }
+     fun View.setRounded(fill: Int, stroke: Int, radiusDp: Int, strokeDp: Int = 0)
+     {
+      background = roundedBg(fill, stroke, context.dp(radiusDp).toFloat(), if(strokeDp > 0) context.dp(strokeDp) else 0)
+     }
+     K6EOF
+     mkdir -p $(dirname android/app/src/main/java/com/metallic/chiaki/home/UiPresets.kt)
+     cat > android/app/src/main/java/com/metallic/chiaki/home/UiPresets.kt <<'K7EOF'
+     package com.metallic.chiaki.home
+     import android.content.Context
+     import org.json.JSONArray
+     import org.json.JSONObject
+     import java.util.Locale
+     fun tr(en: String, ar: String): String = if(Locale.getDefault().language == "ar") ar else en
+     enum class HomeLayout(val id: String, private val en: String, private val ar: String)
+     {
+      CROSSBAR("crossbar", "Cross-bar", "شريط أفقي"),
+      TILES("tiles", "Tiles", "بطاقات"),
+      LIST("list", "List", "قائمة");
+      val title: String get() = tr(en, ar)
+      companion object
+      {
+       fun fromId(id: String?): HomeLayout = values().firstOrNull { it.id == id } ?: CROSSBAR
+      }
+     }
+     enum class BackgroundKind(val id: String, private val en: String, private val ar: String)
+     {
+      WAVES("waves", "Waves", "موجات"),
+      AURORA("aurora", "Aurora", "شفق"),
+      BUBBLES("bubbles", "Bubbles", "فقاعات"),
+      GRADIENT("gradient", "Gradient", "تدرج"),
+      IMAGE("image", "My image", "صورتي");
+      val title: String get() = tr(en, ar)
+      companion object
+      {
+       fun fromId(id: String?): BackgroundKind = values().firstOrNull { it.id == id } ?: WAVES
+      }
+     }
+     class ThemeColors(
+      val id: String,
+      private val en: String,
+      private val ar: String,
+      val top: Int,
+      val bottom: Int,
+      val accent: Int,
+      val text: Int)
+     {
+      val title: String get() = tr(en, ar)
+      companion object
+      {
+       val all: List<ThemeColors> = listOf(
+        ThemeColors("classic", "Classic", "كلاسيكي", 0xFF1B1B1F.toInt(), 0xFF3A3A44.toInt(), 0xFFC8C8D0.toInt(), 0xFFFFFFFF.toInt()),
+        ThemeColors("dynamic", "Dynamic", "ديناميك", 0xFF001B44.toInt(), 0xFF0A4DA2.toInt(), 0xFF3AA0FF.toInt(), 0xFFFFFFFF.toInt()),
+        ThemeColors("frost", "Frost", "جليد", 0xFFEAF2FF.toInt(), 0xFF9FC4FF.toInt(), 0xFF1F6FEB.toInt(), 0xFF10243E.toInt()),
+        ThemeColors("portable", "Portable", "محمول", 0xFF000000.toInt(), 0xFF22262B.toInt(), 0xFFB0B7C0.toInt(), 0xFFFFFFFF.toInt()),
+        ThemeColors("bubble", "Bubble", "فقاعة", 0xFF002F3F.toInt(), 0xFF006D77.toInt(), 0xFF83F2E0.toInt(), 0xFFFFFFFF.toInt())
+       )
+       fun fromId(id: String?): ThemeColors = all.firstOrNull { it.id == id } ?: all[1]
+      }
+     }
+     data class ActiveStyle(
+      val layout: HomeLayout,
+      val background: BackgroundKind,
+      val theme: ThemeColors,
+      val imageUri: String?,
+      val soundUri: String?,
+      val soundEnabled: Boolean)
+     data class UiPreset(
+      val id: String,
+      val name: String,
+      val layout: HomeLayout,
+      val background: BackgroundKind,
+      val themeId: String,
+      val builtIn: Boolean,
+      val imageUri: String? = null,
+      val soundUri: String? = null)
+     class UiStore(context: Context)
+     {
+      private val prefs = context.getSharedPreferences("ui_style", Context.MODE_PRIVATE)
+      companion object
+      {
+       val builtIn: List<UiPreset> = listOf(
+        UiPreset("classic", "Classic", HomeLayout.CROSSBAR, BackgroundKind.WAVES, "classic", true),
+        UiPreset("dynamic", "Dynamic", HomeLayout.TILES, BackgroundKind.AURORA, "dynamic", true),
+        UiPreset("frost", "Frost", HomeLayout.LIST, BackgroundKind.GRADIENT, "frost", true),
+        UiPreset("portable", "Portable", HomeLayout.CROSSBAR, BackgroundKind.WAVES, "portable", true),
+        UiPreset("bubble", "Bubble", HomeLayout.TILES, BackgroundKind.BUBBLES, "bubble", true)
+       )
+      }
+      fun active(): ActiveStyle = ActiveStyle(
+       HomeLayout.fromId(prefs.getString("layout", null)),
+       BackgroundKind.fromId(prefs.getString("background", null)),
+       ThemeColors.fromId(prefs.getString("theme", null)),
+       prefs.getString("image_uri", null),
+       prefs.getString("sound_uri", null),
+       prefs.getBoolean("sound_enabled", true))
+      fun setLayout(v: HomeLayout) { prefs.edit().putString("layout", v.id).apply() }
+      fun setBackground(v: BackgroundKind) { prefs.edit().putString("background", v.id).apply() }
+      fun setTheme(v: ThemeColors) { prefs.edit().putString("theme", v.id).apply() }
+      fun setImage(uri: String?) { prefs.edit().putString("image_uri", uri).apply() }
+      fun setSound(uri: String?)
+      {
+       val e = prefs.edit()
+       e.putString("sound_uri", uri)
+       val id = prefs.getString("active_preset", null)
+       if(id != null)
+       {
+        if(uri == null) e.remove("music_" + id) else e.putString("music_" + id, uri)
+       }
+       e.apply()
+      }
+      fun setSoundEnabled(v: Boolean) { prefs.edit().putBoolean("sound_enabled", v).apply() }
+      fun apply(p: UiPreset)
+      {
+       val e = prefs.edit()
+       e.putString("layout", p.layout.id)
+       e.putString("background", p.background.id)
+       e.putString("theme", p.themeId)
+       if(p.imageUri != null)
+        e.putString("image_uri", p.imageUri)
+       e.putString("active_preset", p.id)
+       e.putString("sound_uri", p.soundUri ?: prefs.getString("music_" + p.id, null))
+       e.apply()
+      }
+      fun customPresets(): List<UiPreset>
+      {
+       val raw = prefs.getString("custom_presets", null) ?: return emptyList()
+       return try
+       {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).map {
+         val o = arr.getJSONObject(it)
+         UiPreset(
+          o.getString("id"),
+          o.getString("name"),
+          HomeLayout.fromId(o.optString("layout")),
+          BackgroundKind.fromId(o.optString("background")),
+          o.optString("theme"),
+          false,
+          if(o.has("image")) o.getString("image") else null,
+          if(o.has("sound")) o.getString("sound") else null)
+        }
+       }
+       catch(e: Exception)
+       {
+        emptyList()
+       }
+      }
+      private fun saveCustom(list: List<UiPreset>)
+      {
+       val arr = JSONArray()
+       for(p in list)
+       {
+        val o = JSONObject()
+        o.put("id", p.id)
+        o.put("name", p.name)
+        o.put("layout", p.layout.id)
+        o.put("background", p.background.id)
+        o.put("theme", p.themeId)
+        if(p.imageUri != null) o.put("image", p.imageUri)
+        if(p.soundUri != null) o.put("sound", p.soundUri)
+        arr.put(o)
+       }
+       prefs.edit().putString("custom_presets", arr.toString()).apply()
+      }
+      fun saveCurrentAs(name: String)
+      {
+       val a = active()
+       val p = UiPreset(
+        "custom_" + System.currentTimeMillis(),
+        name,
+        a.layout,
+        a.background,
+        a.theme.id,
+        false,
+        a.imageUri,
+        a.soundUri)
+       saveCustom(customPresets() + p)
+      }
+      fun deleteCustom(id: String)
+      {
+       saveCustom(customPresets().filter { it.id != id })
+      }
+     }
+     K7EOF
+     cat > /tmp/apply.py <<'PYEOF'
+     import pathlib
+     root = pathlib.Path("android/app/src/main")
+     J = root / "java/com/metallic/chiaki"
+
+     def edit(path, old, new):
+         s = path.read_text(encoding="utf-8")
+         assert s.count(old) == 1, "anchor missing or not unique in %s: %r" % (path, old[:70])
+         path.write_text(s.replace(old, new, 1), encoding="utf-8")
+
+     # --- MainActivity: controller notice
+     m = J / "main/MainActivity.kt"
+     edit(m, "import com.metallic.chiaki.common.ext.putRevealExtra", "import com.metallic.chiaki.common.ext.putRevealExtra\nimport com.metallic.chiaki.controller.ControllerWatcher")
+     edit(m, "\toverride fun onStart()\n\t{\n\t\tsuper.onStart()\n\t\tviewModel.discoveryManager.resume()\n\t}",
+          "\tprivate val controllerWatcher by lazy { ControllerWatcher(this) }\n\n\toverride fun onStart()\n\t{\n\t\tsuper.onStart()\n\t\tviewModel.discoveryManager.resume()\n\t\tcontrollerWatcher.start()\n\t\tcontrollerWatcher.checkConnected()\n\t}")
+     edit(m, "\t\tviewModel.discoveryManager.pause()\n\t}", "\t\tviewModel.discoveryManager.pause()\n\t\tcontrollerWatcher.stop()\n\t}")
+
+     # --- Preferences: video / audio / lag indicator
+     edit(J / "common/Preferences.kt", "\tval logVerboseKey get()",
+          "\tval videoEnabledKey get() = \"video_enabled\"\n\tvar videoEnabled\n\t\tget() = sharedPreferences.getBoolean(videoEnabledKey, true)\n\t\tset(value) { sharedPreferences.edit().putBoolean(videoEnabledKey, value).apply() }\n\n"
+          "\tval audioEnabledKey get() = \"audio_enabled\"\n\tvar audioEnabled\n\t\tget() = sharedPreferences.getBoolean(audioEnabledKey, true)\n\t\tset(value) { sharedPreferences.edit().putBoolean(audioEnabledKey, value).apply() }\n\n"
+          "\tval lagIndicatorKey get() = \"lag_indicator\"\n\tvar lagIndicator\n\t\tget() = sharedPreferences.getBoolean(lagIndicatorKey, true)\n\t\tset(value) { sharedPreferences.edit().putBoolean(lagIndicatorKey, value).apply() }\n\n"
+          "\tval logVerboseKey get()")
+
+     # --- Settings: data store keys + connection test entry
+     sf = J / "settings/SettingsFragment.kt"
+     edit(sf, "\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled\n\t\telse -> defValue",
+          "\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled\n\t\tpreferences.videoEnabledKey -> preferences.videoEnabled\n\t\tpreferences.audioEnabledKey -> preferences.audioEnabled\n\t\tpreferences.lagIndicatorKey -> preferences.lagIndicator\n\t\tpreferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled\n\t\telse -> defValue")
+     edit(sf, "\t\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value\n",
+          "\t\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value\n\t\t\tpreferences.videoEnabledKey -> preferences.videoEnabled = value\n\t\t\tpreferences.audioEnabledKey -> preferences.audioEnabled = value\n\t\t\tpreferences.lagIndicatorKey -> preferences.lagIndicator = value\n\t\t\tpreferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled = value\n")
+     edit(sf, "\t\tsetPreferencesFromResource(R.xml.preferences, rootKey)\n",
+          "\t\tsetPreferencesFromResource(R.xml.preferences, rootKey)\n\n\t\tpreferenceScreen.findPreference<Preference>(\"quality_test\")?.setOnPreferenceClickListener {\n\t\t\tstartActivity(android.content.Intent(requireContext(), com.metallic.chiaki.home.QualityActivity::class.java))\n\t\t\ttrue\n\t\t}\n")
+
+     def sw(key, title, summ, default="true"):
+         return ("        <SwitchPreference\n            app:key=\"%s\"\n            app:defaultValue=\"%s\"\n            app:title=\"%s\"\n            app:summary=\"%s\" />\n\n" % (key, default, title, summ))
+     edit(root / "res/xml/preferences.xml",
+          "        <ListPreference\n            app:key=\"@string/preferences_resolution_key\"",
+          "        <Preference\n            app:key=\"quality_test\"\n            app:title=\"@string/preferences_quality_test_title\"\n            app:summary=\"@string/preferences_quality_test_summary\" />\n\n"
+          + sw("video_enabled", "@string/preferences_video_enabled_title", "@string/preferences_video_enabled_summary")
+          + sw("audio_enabled", "@string/preferences_audio_enabled_title", "@string/preferences_audio_enabled_summary")
+          + sw("@string/preferences_on_screen_controls_enabled_key", "@string/stream_on_screen_controls", "@string/preferences_on_screen_controls_summary")
+          + sw("lag_indicator", "@string/preferences_lag_title", "@string/preferences_lag_summary")
+          + "        <ListPreference\n            app:key=\"@string/preferences_resolution_key\"")
+
+     # --- Strings
+     edit(root / "res/values/strings.xml", "</resources>",
+          "    <string name=\"preferences_video_enabled_title\">Show video</string>\n"
+          "    <string name=\"preferences_video_enabled_summary\">Turn off to stop decoding the picture on this phone (e.g. audio only). The console still sends it.</string>\n"
+          "    <string name=\"preferences_audio_enabled_title\">Play audio</string>\n"
+          "    <string name=\"preferences_audio_enabled_summary\">Turn off to mute the game sound on this phone.</string>\n"
+          "    <string name=\"preferences_on_screen_controls_summary\">Show touch buttons over the picture.</string>\n"
+          "    <string name=\"preferences_lag_title\">Lag indicator</string>\n"
+          "    <string name=\"preferences_lag_summary\">Small status dot while streaming (smooth / lag).</string>\n"
+          "    <string name=\"preferences_quality_test_title\">Test connection and recommended quality</string>\n"
+          "    <string name=\"preferences_quality_test_summary\">Measures your internet speed and suggests a resolution.</string>\n"
+          "</resources>")
+     ar = root / "res/values-ar"
+     ar.mkdir(exist_ok=True)
+     (ar / "strings.xml").write_text(
+         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n"
+         "    <string name=\"preferences_video_enabled_title\">عرض الصورة</string>\n"
+         "    <string name=\"preferences_video_enabled_summary\">أطفئها لإيقاف فك تشفير الصورة على الجوال (مثلاً لو تبي الصوت فقط). البلايستيشن يظل يرسل الصورة.</string>\n"
+         "    <string name=\"preferences_audio_enabled_title\">تشغيل الصوت</string>\n"
+         "    <string name=\"preferences_audio_enabled_summary\">أطفئها لكتم صوت اللعبة على الجوال.</string>\n"
+         "    <string name=\"stream_on_screen_controls\">أزرار اللمس</string>\n"
+         "    <string name=\"preferences_on_screen_controls_summary\">عرض أزرار اللمس فوق الصورة.</string>\n"
+         "    <string name=\"preferences_lag_title\">مؤشر اللاج</string>\n"
+         "    <string name=\"preferences_lag_summary\">نقطة صغيرة أثناء البث تبين إذا فيه لاج.</string>\n"
+         "    <string name=\"preferences_quality_test_title\">فحص الاتصال والجودة الموصى بها</string>\n"
+         "    <string name=\"preferences_quality_test_summary\">يقيس سرعة الإنترنت ويقترح دقة مناسبة.</string>\n"
+         "</resources>\n", encoding="utf-8")
+
+     # --- Manifest: new home screen is the launcher
+     edit(root / "AndroidManifest.xml",
+          "        <activity android:name=\".main.MainActivity\"\n            android:configChanges=\"keyboard|keyboardHidden|orientation|screenSize\"\n            android:exported=\"true\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n                <category android:name=\"android.intent.category.LEANBACK_LAUNCHER\" />\n            </intent-filter>\n        </activity>\n",
+          "        <activity android:name=\".home.HomeActivity\"\n            android:configChanges=\"keyboard|keyboardHidden|orientation|screenSize\"\n            android:exported=\"true\">\n            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n                <category android:name=\"android.intent.category.LEANBACK_LAUNCHER\" />\n            </intent-filter>\n        </activity>\n\n"
+          "        <activity android:name=\".home.AppearanceActivity\"\n            android:configChanges=\"keyboard|keyboardHidden|orientation|screenSize\" />\n\n"
+          "        <activity android:name=\".home.QualityActivity\"\n            android:configChanges=\"keyboard|keyboardHidden|orientation|screenSize\" />\n\n"
+          "        <activity android:name=\".main.MainActivity\"\n            android:configChanges=\"keyboard|keyboardHidden|orientation|screenSize\"\n            android:exported=\"true\" />\n")
+
+     # --- Stream session: video / audio switches
+     ss = J / "session/StreamSession.kt"
+     edit(ss, "\tvar session: Session? = null\n\t\tprivate set\n", "\tvar session: Session? = null\n\t\tprivate set\n\n\tvar videoEnabled: Boolean = true\n\tvar audioEnabled: Boolean = true\n")
+     edit(ss, "\t\t\tval session = Session(connectInfo,",
+          "\t\t\ttry\n\t\t\t{\n\t\t\t\tif(audioEnabled)\n\t\t\t\t\tandroid.system.Os.unsetenv(\"CHIAKI_AUDIO_OFF\")\n\t\t\t\telse\n\t\t\t\t\tandroid.system.Os.setenv(\"CHIAKI_AUDIO_OFF\", \"1\", true)\n\t\t\t}\n\t\t\tcatch(e: Exception) { }\n\t\t\tval session = Session(connectInfo,")
+     edit(ss, "\t\t\tif(surface != null)\n\t\t\t\tsession.setSurface(surface)", "\t\t\tif(surface != null && videoEnabled)\n\t\t\t\tsession.setSurface(surface)")
+     edit(ss, "\t\t\t\tsession?.setSurface(surface)\n", "\t\t\t\tsession?.setSurface(if(videoEnabled) surface else null)\n")
+     edit(ss, "session?.setSurface(Surface(surface))", "session?.setSurface(if(videoEnabled) Surface(surface) else null)")
+     edit(J / "stream/StreamViewModel.kt",
+          "\tval session = StreamSession(connectInfo, logManager, preferences.logVerbose, input)\n",
+          "\tval session = StreamSession(connectInfo, logManager, preferences.logVerbose, input).also {\n\t\tit.videoEnabled = preferences.videoEnabled\n\t\tit.audioEnabled = preferences.audioEnabled\n\t}\n")
+
+     # --- Native: mute audio, quiet log when video is off, frame stats for the lag indicator
+     ao = root / "cpp/audio-output.cpp"
+     edit(ao, "#include <oboe/Oboe.h>\n", "#include <oboe/Oboe.h>\n#include <stdlib.h>\n")
+     edit(ao, "extern \"C\" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t rate, void *audio_output)\n{\n\tauto ao = reinterpret_cast<AudioOutput *>(audio_output);\n",
+          "extern \"C\" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t rate, void *audio_output)\n{\n\tauto ao = reinterpret_cast<AudioOutput *>(audio_output);\n\n\tif(getenv(\"CHIAKI_AUDIO_OFF\"))\n\t{\n\t\tCHIAKI_LOGI(ao->log, \"Audio Output disabled by user setting\");\n\t\tao->stream = nullptr;\n\t\treturn;\n\t}\n")
+     edit(ao, "extern \"C\" void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_count, void *audio_output)\n{\n\tauto ao = reinterpret_cast<AudioOutput *>(audio_output);\n",
+          "extern \"C\" void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_count, void *audio_output)\n{\n\tauto ao = reinterpret_cast<AudioOutput *>(audio_output);\n\n\tif(!ao->stream)\n\t\treturn;\n")
+     vd = root / "cpp/video-decoder.c"
+     edit(vd, "\t\tCHIAKI_LOGE(decoder->log, \"Received video data, but decoder is not initialized!\");\n",
+          "\t\tstatic bool logged_not_initialized = false;\n\t\tif(!logged_not_initialized)\n\t\t{\n\t\t\tlogged_not_initialized = true;\n\t\t\tCHIAKI_LOGE(decoder->log, \"Received video data, but decoder is not initialized!\");\n\t\t}\n")
+     edit(root / "cpp/video-decoder.h", "\tChiakiCodec target_codec;\n} AndroidChiakiVideoDecoder;", "\tChiakiCodec target_codec;\n\tuint64_t stat_frames;\n\tuint64_t stat_lost;\n} AndroidChiakiVideoDecoder;")
+     edit(vd, "\tdecoder->shutdown_output = false;\n\treturn chiaki_mutex_init(&decoder->codec_mutex, false);", "\tdecoder->shutdown_output = false;\n\tdecoder->stat_frames = 0;\n\tdecoder->stat_lost = 0;\n\treturn chiaki_mutex_init(&decoder->codec_mutex, false);")
+     edit(vd, "\tAndroidChiakiVideoDecoder *decoder = user;\n\tchiaki_mutex_lock(&decoder->codec_mutex);\n\n\tif(!decoder->codec)",
+          "\tAndroidChiakiVideoDecoder *decoder = user;\n\tchiaki_mutex_lock(&decoder->codec_mutex);\n\tdecoder->stat_frames++;\n\tif(frames_lost > 0)\n\t\tdecoder->stat_lost += (uint64_t)frames_lost;\n\n\tif(!decoder->codec)")
+     edit(root / "cpp/chiaki-jni.c", "\tandroid_chiaki_video_decoder_set_surface(&session->video_decoder, env, surface);\n}\n",
+          "\tandroid_chiaki_video_decoder_set_surface(&session->video_decoder, env, surface);\n}\n\nJNIEXPORT jlong JNICALL JNI_FCN(sessionGetVideoStat)(JNIEnv *env, jobject obj, jlong ptr, jint which)\n{\n\tAndroidChiakiSession *session = (AndroidChiakiSession *)ptr;\n\treturn (jlong)(which == 0 ? session->video_decoder.stat_frames : session->video_decoder.stat_lost);\n}\n")
+     ck = J / "lib/Chiaki.kt"
+     edit(ck, "\t\t@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)\n", "\t\t@JvmStatic external fun sessionSetSurface(ptr: Long, surface: Surface?)\n\t\t@JvmStatic external fun sessionGetVideoStat(ptr: Long, which: Int): Long\n")
+     edit(ck, "\tfun setSurface(surface: Surface?)\n\t{\n\t\tChiakiNative.sessionSetSurface(nativePtr, surface)\n\t}\n",
+          "\tfun setSurface(surface: Surface?)\n\t{\n\t\tChiakiNative.sessionSetSurface(nativePtr, surface)\n\t}\n\n\tfun videoStat(which: Int): Long = if(nativePtr == 0L) 0L else ChiakiNative.sessionGetVideoStat(nativePtr, which)\n")
+     edit(J / "stream/StreamActivity.kt", "\t\tviewModel.session.attachToSurfaceView(binding.surfaceView)\n",
+          "\t\tviewModel.session.attachToSurfaceView(binding.surfaceView)\n\t\tcom.metallic.chiaki.home.LagIndicator.attach(this, binding.root as ViewGroup) { viewModel.session.session?.let { longArrayOf(it.videoStat(0), it.videoStat(1)) } }\n")
+
+     # --- Android 15 edge-to-edge: keep the bars from covering the content
+     st = root / "res/values/styles.xml"
+     edit(st, "        <item name=\"android:windowActivityTransitions\">true</item>\n    </style>\n\n    <style name=\"AppTheme.Toolbar\"",
+          "        <item name=\"android:windowActivityTransitions\">true</item>\n        <item name=\"android:windowOptOutEdgeToEdgeEnforcement\">true</item>\n    </style>\n\n    <style name=\"AppTheme.Toolbar\"")
+     edit(st, "        <item name=\"android:windowActivityTransitions\">true</item>\n        <item name=\"android:windowDrawsSystemBarBackgrounds\">true</item>",
+          "        <item name=\"android:windowActivityTransitions\">true</item>\n        <item name=\"android:windowOptOutEdgeToEdgeEnforcement\">true</item>\n        <item name=\"android:windowDrawsSystemBarBackgrounds\">true</item>")
+     print("applied")
+     PYEOF
+     python3 /tmp/apply.py
+  - uses: actions/setup-java@v4
+    with:
+     distribution: temurin
+     java-version: 17
+  - name: Install build tools
+    run: |
+     sudo apt-get update
+     sudo apt-get install -y protobuf-compiler python3-protobuf ninja-build
+     yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+     "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+  - name: Build debug APK
+    working-directory: android
+    run: |
+     chmod +x gradlew
+     ./gradlew assembleDebug --no-daemon
+  - uses: actions/upload-artifact@v4
+    with:
+     name: chiaki-apk
+     path: android/app/build/outputs/apk/debug/*.apk
