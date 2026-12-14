@@ -65,7 +65,6 @@ jobs:
 
                   val result = linkedMapOf<Feature, Status>()
 
-                  // الاهتزاز
                   result[Feature.RUMBLE] = try {
                       val has = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                           device.vibratorManager.vibratorIds.isNotEmpty()
@@ -78,7 +77,6 @@ jobs:
                       Status.UNKNOWN
                   }
 
-                  // الجايرو: الفحص الموثوق متوفر من أندرويد 12 وفوق
                   result[Feature.GYRO] = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                       try {
                           val sensors = device.sensorManager.getSensorList(Sensor.TYPE_GYROSCOPE)
@@ -88,7 +86,6 @@ jobs:
                       }
                   } else Status.UNKNOWN
 
-                  // التتش باد
                   val hasTouchpadSource =
                       (device.sources and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
                   result[Feature.TOUCHPAD] = when {
@@ -97,11 +94,9 @@ jobs:
                       else -> Status.UNSUPPORTED
                   }
 
-                  // الزناد التكيفي: ما في طريقة نظامية للتأكد، يخص DualSense فقط
                   result[Feature.ADAPTIVE_TRIGGERS] =
                       if (isDualSense) Status.UNKNOWN else Status.UNSUPPORTED
 
-                  // L2/R2 تناظرية
                   val analogL2 = device.getMotionRange(MotionEvent.AXIS_LTRIGGER) != null ||
                       device.getMotionRange(MotionEvent.AXIS_BRAKE) != null
                   val analogR2 = device.getMotionRange(MotionEvent.AXIS_RTRIGGER) != null ||
@@ -109,7 +104,6 @@ jobs:
                   result[Feature.ANALOG_TRIGGERS] =
                       if (analogL2 && analogR2) Status.SUPPORTED else Status.UNSUPPORTED
 
-                  // L3 / R3
                   val keys = device.hasKeys(KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR)
                   result[Feature.STICK_BUTTONS] = when {
                       keys.all { it } -> Status.SUPPORTED
@@ -179,7 +173,7 @@ jobs:
               }
 
               override fun onInputDeviceAdded(deviceId: Int) {
-                  val device = InputDevice.getDevice(deviceId)
+                  val device = inputManager.getInputDevice(deviceId)
                   if (ControllerCapabilityChecker.isGamepad(device)) {
                       ControllerNotice.show(context, ControllerCapabilityChecker.check(device!!))
                   }
@@ -209,25 +203,50 @@ jobs:
           PYEOF
           python3 /tmp/patch_main.py
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Install build tools
+      - name: Add features (video/audio switches, screen fix)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler python3-protobuf ninja-build
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+          cat > /tmp/patch_features.py <<'FEOF'
+          import pathlib
+          root = pathlib.Path("android/app/src/main")
+          J = root / "java/com/metallic/chiaki"
 
-      - name: Build debug APK
-        working-directory: android
-        run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          def edit(path, old, new, count=1):
+              s = path.read_text(encoding="utf-8")
+              assert old in s, "anchor not found in %s: %r" % (path, old[:60])
+              s = s.replace(old, new, count)
+              path.write_text(s, encoding="utf-8")
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: chiaki-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          # 1) Preferences: video / audio switches
+          edit(J / "common/Preferences.kt",
+               "\tval logVerboseKey get()",
+               "\tval videoEnabledKey get() = \"video_enabled\"\n"
+               "\tvar videoEnabled\n"
+               "\t\tget() = sharedPreferences.getBoolean(videoEnabledKey, true)\n"
+               "\t\tset(value) { sharedPreferences.edit().putBoolean(videoEnabledKey, value).apply() }\n\n"
+               "\tval audioEnabledKey get() = \"audio_enabled\"\n"
+               "\tvar audioEnabled\n"
+               "\t\tget() = sharedPreferences.getBoolean(audioEnabledKey, true)\n"
+               "\t\tset(value) { sharedPreferences.edit().putBoolean(audioEnabledKey, value).apply() }\n\n"
+               "\tval logVerboseKey get()")
+
+          # 2) Settings data store must know the new keys
+          sf = J / "settings/SettingsFragment.kt"
+          edit(sf,
+               "\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled\n\t\telse -> defValue",
+               "\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled\n"
+               "\t\tpreferences.videoEnabledKey -> preferences.videoEnabled\n"
+               "\t\tpreferences.audioEnabledKey -> preferences.audioEnabled\n"
+               "\t\tpreferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled\n"
+               "\t\telse -> defValue")
+          edit(sf,
+               "\t\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value\n",
+               "\t\t\tpreferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value\n"
+               "\t\t\tpreferences.videoEnabledKey -> preferences.videoEnabled = value\n"
+               "\t\t\tpreferences.audioEnabledKey -> preferences.audioEnabled = value\n"
+               "\t\t\tpreferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled = value\n")
+
+          # 3) Settings screen entries
+          edit(root / "res/xml/preferences.xml",
+               "        <ListPreference\n            app:key=\"@string/preferences_resolution_key\"",
+               "        <SwitchPreference\n"
+               "            app:key=\"video_enabled\"\n"
